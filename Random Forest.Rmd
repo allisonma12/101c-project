@@ -1,0 +1,373 @@
+---
+title: "Random Forest"
+author: "Allison Ma"
+date: "2026-12-05"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r}
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(tidyr)
+library(mlr3)
+library(mlr3learners)
+library(mlr3tuning)
+```
+
+## Preprocessing
+```{r}
+amazon <- read.csv("data/amazon-purchases.csv", check.names = FALSE)
+survey <- read.csv("data/survey_train_test.csv")
+amazon <- rename(amazon, Survey.ResponseID = 'Survey ResponseID')
+```
+
+## Aggregation
+```{r}
+amazon <- mutate(amazon,
+    total_cost_purchase = `Purchase Price Per Unit` * Quantity  # total cost of one row in the purchase file
+)
+
+amazon <- mutate(amazon,
+    Category = if_else(is.na(Category) | Category == "", "UNKNOWN", Category) # blank categories become UNKNOWN
+)
+
+purchases_by_person <- group_by(amazon, Survey.ResponseID)
+
+person_features <- summarize(purchases_by_person,
+    n_orders = n(),
+    n_order_days = n_distinct(`Order Date`),
+    total_spend = sum(total_cost_purchase),  # total amount of money spent
+    total_items = sum(Quantity),
+    mean_price = mean(`Purchase Price Per Unit`),
+    n_categories = n_distinct(Category),
+    items_per_day = sum(Quantity) / n_order_days,
+    spend_per_order = total_spend / n_order_days # average amount of money spent per day
+)
+
+```
+
+## Categories
+```{r}
+category_counts <- group_by(amazon, Survey.ResponseID, Category) |> # number items in each category a user purchases
+                   summarize(items = sum(Quantity), .groups = "drop")
+
+category_groups <- list(
+  baby      = c(inc = "BABY|INFANT|DIAPER|TODDLER|NURSING|BREAST_PUMP|PACIFIER|TEETHER|STROLLER|CRIB|CHILDRENS",
+                exc = "^$"),
+  toy       = c(inc = "TOY|DOLL|PUZZLE|BOARD_GAME|TABLETOP_GAME|PLAYSET|STUFFED|CRAFT_KIT",
+                exc = "^PET_"),
+  school    = c(inc = "^ART_|BACKPACK|CRAYON|PENCIL|SCHOOL|BINDER|LUNCH",
+                exc = "COMPUTER"),
+  grocery   = c(inc = paste0("^(FOOD|GROCERY|VEGETABLE|COFFEE|FRUIT|TEA|WATER|MEAT|BREAD|SAUCE|PASTA|",
+                             "BREAKFAST_CEREAL|BABY_FOOD|HERB|SOUP|COOKIE|CRACKER|POPCORN)$|",
+                             "^SNACK|^DRINK_FLAVORED|CANDY|CHEESE|NUT_AND_SEED|JUICE|CONDIMENT|^DAIRY|BEVERAGE|SEASONING"),
+                exc = "ALCOHOLIC"),
+  household = c(inc = paste0("TOILET_PAPER|PAPER_TOWEL|LAUNDRY_DETERGENT|FABRIC_SOFTENER|WASTE_BAG|",
+                             "DISHWASHER_DETERGENT|DISH_SOAP|^CLEANING_AGENT$|SURFACE_CLEANING_WIPE|",
+                             "FACIAL_TISSUE|UTILITY_SPONGE|PAPER_PLATE|PAPER_CUP|NAPKIN"),
+                exc = "HOLDER"),
+  pet       = c(inc = "^(PET|ANIMAL|AQUARIUM)_|LITTER_BOX",
+                exc = "^$"),
+  liquor      = c(inc = "ALCOHOL|WINE|BEER|TOBACCO|ROLLING_PAPER|SMOKING|VAPOR",
+                exc = "^$"),
+  videogame = c(inc = "VIDEO_GAME",
+                exc = "^$"),
+  books     = c(inc = "BOOK$|^ABIS_BOOK|BOOKS_",
+                exc = "^$")
+)
+
+category_lookup <- data.frame(Category = unique(amazon$Category))
+for (i in names(category_groups)) {
+    category_lookup[[i]] <- str_detect(category_lookup$Category, category_groups[[i]]["inc"]) & 
+                            !str_detect(category_lookup$Category, category_groups[[i]]["exc"])
+}
+
+# outputs a table containing response ID, category, number of items, and which category group it belongs to
+group_features <- left_join(category_counts, category_lookup, by = "Category") |> group_by(Survey.ResponseID) |> summarize(total_items = sum(items), .groups = "drop")
+for (g in names(category_groups)) {
+    items_in_group <- left_join(category_counts, category_lookup, by = "Category") |> 
+                      group_by(Survey.ResponseID) |>
+                      summarize(n = sum(items[.data[[g]]]), .groups = "drop")
+    group_features[[paste0("share_", g)]] <- items_in_group$n / group_features$total_items
+    group_features[[paste0("any_", g)]] <- as.integer(items_in_group$n > 0)
+}
+group_features <- select(group_features, -total_items) # remove total_items because it already exists in person_features
+```
+
+## Title Keywords
+```{r}
+title_key_words<- c(
+  kids    = "\\bkids?\\b|\\bchildren|\\bchild'?s?\\b|\\byouth\\b",
+  toddler = "toddler|infant|newborn|\\bbaby\\b",
+  boys    = "\\bboys?\\b|\\bboy's",
+  girls   = "\\bgirls?\\b|\\bgirl's",
+  women   = "\\bwomen'?s?\\b|\\bladies\\b",
+  men     = "\\bmen'?s?\\b",
+  family  = "\\bfamily\\b",
+  bulk    = "\\bbulk\\b|value pack|\\b[0-9]{2,} ?(pack|count|ct)\\b|pack of [0-9]{2,}",
+  school  = "\\bschool\\b|classroom"
+)
+
+amazon <- mutate(amazon, lower_title = tolower(coalesce(Title, "")))
+for (k in names(title_key_words)) {
+  amazon[[paste0("title_", k)]] <- str_detect(amazon$lower_title, title_key_words[[k]])
+}
+title_features <- amazon |>
+    group_by(Survey.ResponseID) |>
+    summarize(across(starts_with("title_"), mean), .groups = "drop")
+```
+
+## Top 50 Categories
+```{r}
+top_categories <- category_counts |>
+  filter(!is.na(Category) & Category != "") |>
+  count(Category, name = "n_buyers", sort = TRUE) |>
+  arrange(desc(n_buyers)) |>
+  slice_head(n = 50) |>
+  pull(Category)
+
+# share of each person's items in each top 50 category
+
+top_cat_features <- category_counts |>
+    filter(Category %in% top_categories) |>
+    left_join(select(person_features, Survey.ResponseID, total_items), by = "Survey.ResponseID") |>
+    mutate(share = items / total_items) |>
+    select(Survey.ResponseID, Category, share) |>
+    pivot_wider(names_from = Category, values_from = share, names_prefix = "cat_", values_fill = 0)
+
+```
+
+## Join Features
+```{r}
+full <- survey |>
+    select(Survey.ResponseID, test, hh_size = Q.amazon.use.hh.size.num, gender = Q.demos.gender, state = Q.demos.state) |>
+    left_join(person_features, by = "Survey.ResponseID") |>
+    left_join(group_features, by = "Survey.ResponseID") |>
+    left_join(title_features, by = "Survey.ResponseID") |>
+    left_join(top_cat_features, by = "Survey.ResponseID") |>
+    mutate(across(where(is.numeric) & !hh_size, ~ coalesce(.x, 0)),
+           gender = factor(gender),
+           state = factor(state))
+
+# Split into train and test
+train_data <- full |> filter(!test) |> select(-test, -Survey.ResponseID)
+test_data <- full |> filter(test) |> select(-test, -hh_size)
+```
+
+## Random Forest Model
+```{r}
+set.seed(101)
+
+tsk_rf <- as_task_regr(train_data, target = "hh_size", id = "hh_size")
+rf <- lrn("regr.ranger",
+          num.trees = 500,
+          mtry.ratio = to_tune(0.05, 0.6),
+          min.node.size   = to_tune(1, 30),
+          sample.fraction = to_tune(0.5, 1))
+
+at_rf <- auto_tuner(
+  tuner      = tnr("random_search"),
+  learner    = rf,
+  resampling = rsmp("cv", folds = 5),
+  measure    = msr("regr.rmse"),
+  term_evals = 30
+)
+
+rr_rf <- resample(tsk_rf, at_rf, rsmp("cv", folds = 5)) # don't need?
+rr_rf$aggregate(msr("regr.rmse"))
+
+at_rf$train(tsk_rf)
+at_rf$tuning_result
+```
+
+## Predict
+```{r}
+test_x <- select(test_data, all_of(tsk_rf$feature_names)) # same predictor columns as train
+rf_pred <- predict(at_rf, newdata = test_x)
+
+submission <- data.frame(Survey.ResponseID = test_data$Survey.ResponseID,
+                         Q.amazon.use.hh.size.num = rf_pred)
+
+sample_sol <- read.csv("data/sample_sol.csv")
+submission <- sample_sol |>
+  select(Survey.ResponseID) |>
+  left_join(submission, by = "Survey.ResponseID")
+
+# Stop if any of the rows produce NA or we don't have 2,000 rows
+stopifnot(!anyNA(submission$Q.amazon.use.hh.size.num),
+          nrow(submission) == nrow(sample_sol))
+
+# Write the submission csv
+write.csv(submission, "submission.csv", row.names = FALSE)
+```
+
+## XGBoost Model
+Same predictors as the random forest. `gender` and `state` are one-hot encoded because XGBoost needs numeric inputs.
+```{r}
+library(mlr3pipelines)
+set.seed(101)
+
+tsk_xgb <- as_task_regr(train_data, target = "hh_size", id = "hh_size")
+
+xgb <- lrn("regr.xgboost",
+           nthread          = parallel::detectCores(),
+           nrounds          = to_tune(100, 1000),
+           eta              = to_tune(0.01, 0.1, logscale = TRUE),
+           max_depth        = to_tune(2, 6),
+           min_child_weight = to_tune(1, 20),
+           subsample        = to_tune(0.5, 1),
+           colsample_bytree = to_tune(0.3, 1),
+           lambda           = to_tune(1e-2, 1e2, logscale = TRUE),
+           alpha            = to_tune(1e-3, 10, logscale = TRUE))
+
+lrn_xgb <- as_learner(po("encode", method = "one-hot") %>>% xgb)
+
+at_xgb <- auto_tuner(
+  tuner      = tnr("random_search"),
+  learner    = lrn_xgb,
+  resampling = rsmp("cv", folds = 5),
+  measure    = msr("regr.rmse"),
+  term_evals = 50
+)
+
+rr_xgb <- resample(tsk_xgb, at_xgb, rsmp("cv", folds = 5)) # nested CV estimate, compare to rr_rf
+rr_xgb$aggregate(msr("regr.rmse"))
+
+at_xgb$train(tsk_xgb)
+at_xgb$tuning_result
+```
+
+## XGBoost Predict
+```{r}
+test_x_xgb <- select(test_data, all_of(tsk_xgb$feature_names)) # same predictor columns as train
+xgb_pred <- predict(at_xgb, newdata = test_x_xgb)
+xgb_pred <- pmin(pmax(xgb_pred, 1), 4) # household size is between 1 and 4
+
+xgb_submission <- data.frame(Survey.ResponseID = test_data$Survey.ResponseID,
+                             Q.amazon.use.hh.size.num = xgb_pred)
+
+xgb_submission <- sample_sol |>
+  select(Survey.ResponseID) |>
+  left_join(xgb_submission, by = "Survey.ResponseID")
+
+# Stop if any of the rows produce NA or we don't have 2,000 rows
+stopifnot(!anyNA(xgb_submission$Q.amazon.use.hh.size.num),
+          nrow(xgb_submission) == nrow(sample_sol))
+
+write.csv(xgb_submission, "xgb_submission.csv", row.names = FALSE)
+```
+
+## Extra Features
+More purchase-history features for the improved XGBoost: product variety, price spread, holiday share, shipping, category variety (entropy) and yearly items. `state` (52 levels) is grouped into the 9 census divisions.
+```{r}
+amazon <- mutate(amazon,
+    order_date = as.Date(`Order Date`),
+    year = as.integer(format(order_date, "%Y")),
+    month = as.integer(format(order_date, "%m")),
+    ship_state = coalesce(`Shipping Address State`, ""))
+
+extra_features <- amazon |>
+  group_by(Survey.ResponseID) |>
+  summarize(
+    n_asins = n_distinct(`ASIN/ISBN (Product Code)`),           # number of different products bought
+    span_days = as.numeric(max(order_date) - min(order_date)), # days between first and last order
+    median_price = median(`Purchase Price Per Unit`),
+    sd_price = coalesce(sd(`Purchase Price Per Unit`), 0),     # 0 for people with a single purchase row
+    max_price = max(`Purchase Price Per Unit`),
+    mean_qty = mean(Quantity),
+    share_multi_qty = mean(Quantity > 1),                      # share of rows with more than one unit
+    share_spend_novdec = sum(total_cost_purchase[month %in% 11:12]) / sum(total_cost_purchase), # holiday share
+    n_ship_states = n_distinct(ship_state[ship_state != ""]),
+    share_no_ship_state = mean(ship_state == ""),
+    .groups = "drop")
+
+# how spread out a person's items are across categories (higher = more varied buying)
+entropy_features <- category_counts |>
+  group_by(Survey.ResponseID) |>
+  summarize(cat_entropy = -sum((items / sum(items)) * log(items / sum(items))), .groups = "drop")
+
+# items bought in each full year
+yearly_items <- amazon |>
+  filter(year %in% 2018:2022) |>
+  group_by(Survey.ResponseID, year) |>
+  summarize(items = sum(Quantity), .groups = "drop") |>
+  pivot_wider(names_from = year, values_from = items, names_prefix = "items_", values_fill = 0)
+
+state_lookup <- data.frame(state = c(state.name, "District of Columbia"),
+                           division = c(as.character(state.division), "South Atlantic"))
+
+full2 <- full |>
+  left_join(extra_features, by = "Survey.ResponseID") |>
+  left_join(entropy_features, by = "Survey.ResponseID") |>
+  left_join(yearly_items, by = "Survey.ResponseID") |>
+  mutate(state = as.character(state)) |>
+  left_join(state_lookup, by = "state") |>
+  mutate(across(where(is.numeric) & !hh_size, ~ coalesce(.x, 0)),
+         items_per_month = total_items / (span_days / 30.44 + 1),
+         division = factor(coalesce(division, "Outside US"))) |>
+  select(-state)
+
+# Split into train and test
+train_data2 <- full2 |> filter(!test) |> select(-test, -Survey.ResponseID)
+test_data2 <- full2 |> filter(test) |> select(-test, -hh_size)
+```
+
+## Improved XGBoost Model
+Old predictors with `state` grouped into census divisions, plus the extra features. Early stopping picks the number of trees (`nrounds`) inside the tuning, and the tuning ranges are narrowed to slow learning rates, shallow trees and stronger regularization, which suit about 3,000 noisy rows.
+```{r}
+set.seed(101)
+
+tsk_xgb2 <- as_task_regr(train_data2, target = "hh_size", id = "hh_size")
+
+xgb2 <- lrn("regr.xgboost",
+            nthread               = parallel::detectCores(),
+            nrounds               = to_tune(upper = 3000, internal = TRUE), # early stopping picks the number of trees
+            early_stopping_rounds = 100,
+            eval_metric           = "rmse",
+            eta                   = to_tune(0.01, 0.05, logscale = TRUE),
+            max_depth             = to_tune(2, 5),
+            min_child_weight      = to_tune(5, 40),
+            subsample             = to_tune(0.5, 0.9),
+            colsample_bytree      = to_tune(0.2, 0.8),
+            lambda                = to_tune(1, 100, logscale = TRUE),
+            alpha                 = to_tune(1e-2, 10, logscale = TRUE))
+
+lrn_xgb2 <- as_learner(po("encode", method = "one-hot") %>>% xgb2)
+set_validate(lrn_xgb2, validate = "test") # early stopping is checked on each held-out fold
+
+at_xgb2 <- auto_tuner(
+  tuner      = tnr("random_search"),
+  learner    = lrn_xgb2,
+  resampling = rsmp("cv", folds = 5),
+  measure    = msr("regr.rmse"),
+  term_evals = 50
+)
+
+at_xgb2$train(tsk_xgb2)
+at_xgb2$tuning_result # compare regr.rmse with at_xgb$tuning_result
+```
+
+## Improved XGBoost Predict
+```{r}
+test_x_xgb2 <- select(test_data2, all_of(tsk_xgb2$feature_names)) # same predictor columns as train
+xgb2_pred <- predict(at_xgb2, newdata = test_x_xgb2)
+xgb2_pred <- pmin(pmax(xgb2_pred, 1), 4) # household size is between 1 and 4
+
+xgb2_submission <- data.frame(Survey.ResponseID = test_data2$Survey.ResponseID,
+                              Q.amazon.use.hh.size.num = xgb2_pred)
+
+xgb2_submission <- sample_sol |>
+  select(Survey.ResponseID) |>
+  left_join(xgb2_submission, by = "Survey.ResponseID")
+
+# Stop if any of the rows produce NA or we don't have 2,000 rows
+stopifnot(!anyNA(xgb2_submission$Q.amazon.use.hh.size.num),
+          nrow(xgb2_submission) == nrow(sample_sol))
+
+write.csv(xgb2_submission, "xgb_improved_submission.csv", row.names = FALSE)
+```

@@ -1,0 +1,178 @@
+---
+title: "STATS 101C Group Project Regression"
+author: "Group 58"
+date: "2026-12-08"
+output: 
+  pdf_document:
+    extra_dependencies: ["float"]
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.pos="H")
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(tidyr)
+library(mlr3)
+library(mlr3learners)
+library(mlr3tuning)
+```
+
+## Introduction: Context and Background
+
+Online shopping habits can reveal a lot about an individual’s lifestyle, including the household they live in. In this project, we explore how Amazon purchase histories can be used to predict household size. We wanted to see whether factors such as purchasing frequency, spending habits, and the types of items purchased could help distinguish between smaller and larger households. Using our findings from the exploratory data analysis, we created additional predictors and explored three modeling approaches: Elastic Net regression, an ensemble of Random Forest and XGBoost, and a separately tuned XGBoost model. We evaluated these models using root mean squared error (RMSE) to determine which approach was most effective at predicting household size.
+
+## Exploratory Data Analysis
+
+```{r captions, include=FALSE}
+eda1 <- "From this plot, we learn that those who had a child during the survey period had a higher median in total spending. However, we can’t assume that larger total spending is correlated with having a child because many of those who did not have a child in this time spent more than those who did, and those who did not have a child in the given time period may have already had children."
+eda2 <- "This is a quick visualization to get an idea of how our household size variable is distributed. The majority in the sample have a household size of 2, while 3 is the least common observation."
+eda3 <- "This visualization shows us that it is very rare for households with very high incomes to have just one person, whereas incomes in the \\$25K-\\$75K range have a much higher chance of being a household with only one person."
+eda4 <- "The number of Amazon purchases seems to increase slightly as the household size increases, with households of four having the largest median and larger spread. But, there is a lot of overlap between the groups and all of the household sizes have outliers. This shows that household size might be related to purchasing frequency, but it is probably not a strong predictor on its own."
+eda5 <- "The average number of toy purchases increases with household size, going from a little more than 1 purchase for single-person households to over 4 for four-person households. This could be because larger households are more likely to have children, but we can’t confirm that from this graph by itself. Overall, toy purchases seem to have a positive relationship with household size and could be a useful predictor for our model."
+eda6 <- "Households with more people generally purchase items from a wider variety of categories, with households of two and four having slightly higher medians. But, the distributions overlap a bit, and there is a lot of variation in each household size. This shows that category diversity may help predict household size, but it is probably not a strong predictor on its own."
+```
+
+To get a better understanding of our dataset and variables, we created visualizations with variables from the dataset as well as engineering variables including total number of items purchased, average price of purhcased items, and percentage of purchases that fall into specific categories.
+
+```{r, echo=FALSE, out.width="80%", fig.align="center", fig.cap=eda1}
+knitr::include_graphics("eda/eda1.png")
+```
+
+```{r, echo=FALSE, out.width="80%", fig.align="center", fig.cap=eda2}
+knitr::include_graphics("eda/eda2.png")
+```
+
+```{r, echo=FALSE, out.width="80%", fig.align="center", fig.cap=eda3}
+knitr::include_graphics("eda/eda3.png")
+```
+
+```{r, echo=FALSE, out.width="80%", fig.align="center", fig.cap=eda4}
+knitr::include_graphics("eda/eda4.png")
+```
+
+```{r, echo=FALSE, out.width="80%", fig.align="center", fig.cap=eda5}
+knitr::include_graphics("eda/eda5.png")
+```
+
+```{r, echo=FALSE, out.width="80%", fig.align="center", fig.cap=eda6}
+knitr::include_graphics("eda/eda6.png")
+```
+
+
+## Preprocessing
+
+We have four main preprocessing steps to produce the dataset that we eventually train our models on.
+Aggregation: We started by creating new columns with aggregated features grouped by individual including the total number of orders and total amount of money spent. WHY???
+Categories: From our EDA, we realized that there was a relationship between the categories that individuals bought from and their household size. In response to this, we grouped categories from the dataset into groups to find the share of orders an individual placed that were in the specific group.
+Title Keywords: A similar idea was applied to title keywords. Many items contained keywords in their title that could indicate household size, like whether the item was a bulk/family size. In response to this, we grouped keywords into groups and how the share of items an individual purchased that had these keywords.
+Top 50 Categories: Finally, we found the top 50 categories with the most purchased items, and found the share of each individual's items that fell in the top categories.
+We joined all the new engineered features to form a full dataset that we split into a train and test set.
+
+## Candidate Models / Model Evaluation / Tuning
+
+\renewcommand{\arraystretch}{1.5}
+
+| Model Identifier | Type of Model | Variables in the Model | Hyperparameters |
+|:-----------|:-------------|:-------------------------|:-------------------|
+|`elastic_net`| Elastic Net regression | 140 predictors | `alpha = 1`, `lambda = 0.026743` |
+|`xgb_1` | XGBoost regression | 95 predictors: Category-group shares/flags (18); Gender, Shipping State (2); Purchase aggregates (16); Title keyword rates (9); Top-50 category shares (50) | booster = gbtree; verbosity = 0; use_pred_offset = TRUE; alpha = 0.977; colsample_bylevel = 0.637; colsample_bytree = 0.729; eta = 0.0946; lambda = 13.4; max_depth = 3; nrounds = 79; subsample = 0.631 |
+|`random_forest`| Random Forest| 95 predictors: Category-group shares/flags (18); Gender, Shipping State (2); Purchase aggregates (16); Title keyword rates (9); Top-50 category shares (50)| num.trees = 500; min.node.size = 24; mtry.ratio = 0.463; sample.fraction = 0.52|
+|`xgb_2`| XGBoost regression|87 predictors: Category-group shares/flags (18); Gender, State (2); Purchase aggregates (8); Title keyword rates (9); Top-50 category shares (50) | nrounds = 738; eta = 0.0106; max_depth = 4; min_child_weight = 9.85; subsample = 0.752; colsample_bytree = 0.634; lambda = 18.4; alpha = 0.00155 |
+
+\renewcommand{\arraystretch}{1}
+
+### Model 1: Elastic Net
+
+For our first model, we used Elastic Net regression to predict household size. The model contains 140 predictors after encoding categorical variables, including purchasing behavior, product categories, keywords found in product titles, gender, and shipping state. We chose Elastic Net because many of these predictors may be correlated with one another. By combining Ridge and Lasso regression, we can reduce the effect of less useful predictors and potentially reduce overfitting.
+
+To interpret this model, we should first look at feature importance (Figure 7). We calculated importance by multiplying the absolute value of each coefficient by the standard deviation of its corresponding predictor. This allows us to compare the importance of predictors that are measured on different scales.
+
+```{r, echo=FALSE, fig.align="center", fig.width=6, fig.height=4, fig.cap="Variable Importance Plot"}
+readRDS("graphs/elastic_net_var_imp")
+```
+
+The three most important predictors in this model were title_kids (the proportion of purchased items with keywords related to kids in their titles), n_order_days (the number of distinct days an individual placed an order), and title_toddler (the proportion of purchased items with toddler-related keywords in their titles). Interestingly, title_kids was considerably more important than the other two predictors. This makes sense given what we found in our EDA, where larger households tended to purchase more toys. Other important predictors included whether an individual purchased video games and the proportion of pet-related items they purchased.
+
+[insert ICE plots]
+For the ICE plots above, we chose three observations with low, median, and high predicted household sizes to see how their predictions would change if the values of certain predictors were different.
+
+For all three observations, the predicted household size increases as the value of title_kids increases. A similar trend can be seen for n_order_days and title_toddler, although the increase in predicted household size is not as large. For these two predictors, the observation with the highest predicted household size remains constant at 4. This is because we restricted our predictions to be between 1 and 4. We can also see that most of the lines are parallel to one another, which is expected since Elastic Net is a linear model.
+
+[insert PDP pots]
+
+From the PDP plots, we can see that all three predictors have a positive relationship with predicted household size. The largest change in prediction over the ranges shown comes from title_kids, where the average predicted household size increases from around 2.26 to 2.87. For n_order_days, the average predicted household size increases from around 2.36 to 2.59 as the number of days an individual placed orders increases. The relationship between title_toddler and predicted household size is also positive, with predictions increasing from around 2.40 to 2.58.
+
+### Model 2: XGBoost and Random Forest
+
+In this model, we created a tuned XGBoost model and a tuned random forest model and trained them on the same training set. Then, their predictions were averaged with equal weights. The training and testing datasets both underwent the same preprocessing workflow discussed earlier.
+
+To interpret this model ensemble, we must first take a look at feature importance (depicted below). Out of the 6 most impactful variables for each model, the XGBoost and Random Forest models agreed on 4 of them. These variables are deemed important because permuting them would significantly increase the RMSE. The 4 predictors that were in the Top 6 for both models were title_kids (the percentage of items ordered that are classified as being for kids by their title), title_boys (the percentage of items ordered that are classified as being for young boys by their title), title_girls (the percentage of items ordered that are classified as being for young girls by their title), and tenure_days (the duration between the user's first and last order in the dataset). 
+
+[importance plots]
+
+XGBoost also included cat_HEADPHONES and n_order_days in the Top 6, while Random Forest included share_videogame and title_toddler. This tells me that the Random Forest model relied more heavily on the title groupings for its predictions than the XGBoost model did.
+
+The ICE plots below show that for the XGBoost model and the Random Forest model, the predictions of household size would not have varied that much if the values from title_girls and title_boys were different. However, clear trends can be seen for tenure_days and title_kids. For all observations, the household size prediction would have decreased if the value of tenure_days increased. This trend is not as pronounced in the random forest model. On the other hand, the household size prediction would have increased if the value of title_kids increased, ultimately leveling out around the 1.2 value. This trend is even more pronounced in the random forest model, but the point where predictions level off is at about 0.8.
+
+[insert ICE]
+
+The following PDP plots provide a more simplified visualization of these trends and associations.
+
+[insert PDP]
+
+### Model 3: XGBoost
+
+This XGBoost model predicts household size with 87 predictors from each individual's Amazon purchase history.
+Predictors include overall shopping behavior, top purchase cateogries, product keywords, state, and individual gender.
+59 of the 87 predictors are category shares that represent the share of an individual's orders that fall in that category.
+Hyperparameters were tuned with random search and resampled with 5-fold cross validation on the training data by comparing RMSE.
+After tuning, we refit the model with the best hyperparameters on the training data, and wrote the submission CSV.
+
+[insert pdp and ice plots]
+The PDP plots show the top 6 most important variables in this model: cellular phone cateogry, headphones category, number of days ordered, share of pet items purchased, fraction of purchases with titles with kids keywords, and fraction of purchases with titles with toddler keywords.
+Out of these variables, the fraction of purchases with titles with kids keywords has the largest effect on predicted household size as the predicted size increases from around  2.25 to 2.75 when the fraction of items with kids keywords increases. The share of pet items purchased has a negative effect on predicted household size, with predicted size decreasing as the share of pet items decreases.
+With the ICE plots, we can see how the model's prediction changes when we vary a specific predictor, keeping other predictors fixed. The plotted ICE plots demonstrate that the effects of number of orders, the share of items that are in the household category, and the total items purchased all eventually level out to have no effect on predicted household size. For the number of orders, specifically, when number of orders increases from 100 to 1,000 orders, the predicted household size increases but then plateaus around 1,300 orders.
+
+### Model Evaluation and Tuning
+For this XGBoost model, we evaluated performance by comparing the RMSE of different hyperparameter combinations with 5-fold cross-validation.
+We fit a baseline XGBoost model with default hyperparameters of `eta = 0.3` and `max_depth = 6`. For hyperparameter tuning, we used random search with different combinations of configurations. We varied the number of boosting rounds, learning rate, max tree depth, minimum child weight, row and column subsampling, and L1 and L2 penalties. For each configuration, we ran 5-fold cross-validation to get an RMSE, and then selected the configuration with the loweset RMSE. We finally fit the model with the best set of hyperparameters on the training data to get our final predictions.
+
+### Summary table
+```{r, echo = FALSE}
+# fill with other model rmses
+summary_table <- data.frame(
+  Model = c("Elastic Net (`elastic_net`)", "Average of XGBoost and Random Forest (`xgb_1` and `random_forest`)", "XGBoost (`xgb_2`)"), 
+  "Public Score RMSE" = c(1.04761, 1.02338, 1.01466)
+)
+
+knitr::kable(summary_table, escape = FALSE, align = "lr", row.names = FALSE, col.names = c("Model", "Public Score RMSE"))
+```
+
+## Discussion of Final Model
+
+We will be selecting Model 3 as our submission for the Kaggle competition. This model resulted in the lowest public Kaggle score among our submissions (1.01466), although its private score of 1.03948 was not the lowest out of all our submissions. After analyzing each model’s predictive accuracy through cross-validation, we believe Model 3 is the best fit for predicting unseen data. This conjecture is supported by...
+
+One of the strengths of this model is its ability to notice any patterns between household size and item category and title. By including logic that would assign an item such as a baby bottle to the “Baby” category group, the model can look for other Amazon users who ordered a similarly titled or categorized item to identify users with potentially large families. The model also effectively uses feature engineering to get a glimpse into the user’s Amazon behavior, such as their order frequency and average spending per order.
+
+However, the model does not have any feature engineering using the delivery state. There may be some influential patterns, such as the number of states a user requested delivery to, but this predictor is not created for the model. Also, the model’s hyperparameters are tuned via a random search, whereas a grid search might lead to hyperparameters that are more globally optimal. Going forward, here are three ideas for more features that could be engineered to improve the model:
+- Percentage of a user’s orders that include more than 1 of any individual item
+- Items ordered per day
+- Maximum expenditure
+
+Another strategy that would have improved this model is the inclusion of the user’s Amazon search history in the dataset, not just their completed orders. For example, with this inclusion, users with babies can be identified by their search for a pacifier even if they never buy it. A second data inclusion that would be helpful is the number of different devices used to log into the same account. This could be indicative of a larger family with different users under the same account. Still, with the limited predictors available, we are confident in our selected model’s ability to effectively predict the household size of Amazon users based primarily on their order history.
+
+## AI Usage Statement
+
+| Tool | Used for (section and task) | What we checked or changed ourselves |
+|:-----|:----------------------------|:------------------------------------|
+|Claude|Sections 3--5: R code for formatting figures (layout, how to add captions) and regression tables (`stargazer` and `kable` layout). | Re-ran all code ourselves; wrote our own figure captions; checked every table value against our own R output; chose which tests and models to report ourselves. |
+|Claude|Sections 1--9: reviewed drafts against the rubric; suggested revised wording for Sections 3, 4, 6, 7, 8 and 9 (e.g., baseline interpretation, cleaning justification, Hausman and clustering sentences, literature comparison).|Decided which suggestions to accept; edited the wording; checked each claim against our results and tables.|
+
+## Appendix: Team Member Contributions
+
+| Team Member | Contribution |
+|:----------|:-----------------------------------------------------------|
+|Nishtha|Designing and analyzing Model 1; Write-Up: Introduction, Model 1 Analysis |
+|Alan|Designing and analyzing Model 2; Write-Up: Model 2 Analysis, Discussion, AI Usage Statement|
+|Allison|Designing and analyzing Model 3; Write-Up: Preprocessing, Model 3 Analysis|

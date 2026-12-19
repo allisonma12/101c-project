@@ -1,0 +1,567 @@
+---
+title: "STATS 101C Final Project: Code"
+author: "Group 58"
+date: "2026-12-09"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Packages
+
+```{r}
+# AI help to ensure necessary packages load
+# Install any missing packages from CRAN, then load them
+pkgs <- c("dplyr", "stringr", "tidyr", "tibble", "ggplot2", "glmnet", "ranger", "xgboost", "rpart",
+          "mlr3", "mlr3learners", "mlr3pipelines", "mlr3tuning", "paradox")
+missing_pkgs <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+}
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+# Hide mlr3's progress messages so the tuning logs don't fill the PDF
+lgr::get_logger("mlr3")$set_threshold("warn")
+lgr::get_logger("bbotk")$set_threshold("warn")
+```
+
+## Data
+
+```{r}
+amazon_raw <- read.csv("amazon-purchases.csv", check.names = FALSE)
+survey     <- read.csv("survey_train_test.csv")
+sample_sol <- read.csv("sample_sol.csv")
+```
+
+## Preprocessing (Models 1 and 3)
+
+### Aggregation
+```{r}
+amazon <- rename(amazon_raw, Survey.ResponseID = `Survey ResponseID`)
+
+amazon <- mutate(amazon,
+    total_cost_purchase = `Purchase Price Per Unit` * Quantity  # total cost of one row in the purchase file
+)
+
+amazon <- mutate(amazon,
+    Category = if_else(is.na(Category) | Category == "", "UNKNOWN", Category) # blank categories become UNKNOWN
+)
+
+purchases_by_person <- group_by(amazon, Survey.ResponseID)
+
+person_features <- summarize(purchases_by_person,
+    n_orders = n(),
+    n_order_days = n_distinct(`Order Date`),
+    total_spend = sum(total_cost_purchase),  # total amount of money spent
+    total_items = sum(Quantity),
+    mean_price = mean(`Purchase Price Per Unit`),
+    n_categories = n_distinct(Category),
+    items_per_day = sum(Quantity) / n_order_days,
+    spend_per_order = total_spend / n_order_days # average amount of money spent per day
+)
+```
+
+### Categories
+```{r}
+category_counts <- group_by(amazon, Survey.ResponseID, Category) |> # number items in each category a user purchases
+                   summarize(items = sum(Quantity), .groups = "drop")
+
+# AI help to produce category groups
+category_groups <- list(
+  baby      = c(inc = "BABY|INFANT|DIAPER|TODDLER|NURSING|BREAST_PUMP|PACIFIER|TEETHER|STROLLER|CRIB|CHILDRENS",
+                exc = "^$"),
+  toy       = c(inc = "TOY|DOLL|PUZZLE|BOARD_GAME|TABLETOP_GAME|PLAYSET|STUFFED|CRAFT_KIT",
+                exc = "^PET_"),
+  school    = c(inc = "^ART_|BACKPACK|CRAYON|PENCIL|SCHOOL|BINDER|LUNCH",
+                exc = "COMPUTER"),
+  grocery   = c(inc = paste0("^(FOOD|GROCERY|VEGETABLE|COFFEE|FRUIT|TEA|WATER|MEAT|BREAD|SAUCE|PASTA|",
+                             "BREAKFAST_CEREAL|BABY_FOOD|HERB|SOUP|COOKIE|CRACKER|POPCORN)$|",
+                             "^SNACK|^DRINK_FLAVORED|CANDY|CHEESE|NUT_AND_SEED|JUICE|CONDIMENT|^DAIRY|BEVERAGE|SEASONING"),
+                exc = "ALCOHOLIC"),
+  household = c(inc = paste0("TOILET_PAPER|PAPER_TOWEL|LAUNDRY_DETERGENT|FABRIC_SOFTENER|WASTE_BAG|",
+                             "DISHWASHER_DETERGENT|DISH_SOAP|^CLEANING_AGENT$|SURFACE_CLEANING_WIPE|",
+                             "FACIAL_TISSUE|UTILITY_SPONGE|PAPER_PLATE|PAPER_CUP|NAPKIN"),
+                exc = "HOLDER"),
+  pet       = c(inc = "^(PET|ANIMAL|AQUARIUM)_|LITTER_BOX",
+                exc = "^$"),
+  liquor      = c(inc = "ALCOHOL|WINE|BEER|TOBACCO|ROLLING_PAPER|SMOKING|VAPOR",
+                exc = "^$"),
+  videogame = c(inc = "VIDEO_GAME",
+                exc = "^$"),
+  books     = c(inc = "BOOK$|^ABIS_BOOK|BOOKS_",
+                exc = "^$")
+)
+
+category_lookup <- data.frame(Category = unique(amazon$Category))
+for (i in names(category_groups)) {
+    category_lookup[[i]] <- str_detect(category_lookup$Category, category_groups[[i]]["inc"]) &
+                            !str_detect(category_lookup$Category, category_groups[[i]]["exc"])
+}
+
+# outputs a table containing response ID, category, number of items, and which category group it belongs to
+group_features <- left_join(category_counts, category_lookup, by = "Category") |> group_by(Survey.ResponseID) |> summarize(total_items = sum(items), .groups = "drop")
+for (g in names(category_groups)) {
+    items_in_group <- left_join(category_counts, category_lookup, by = "Category") |>
+                      group_by(Survey.ResponseID) |>
+                      summarize(n = sum(items[.data[[g]]]), .groups = "drop")
+    group_features[[paste0("share_", g)]] <- items_in_group$n / group_features$total_items
+    group_features[[paste0("any_", g)]] <- as.integer(items_in_group$n > 0)
+}
+group_features <- select(group_features, -total_items) # remove total_items because it already exists in person_features
+```
+
+### Title Keywords
+```{r}
+# AI help to create keyword groups
+title_key_words <- c(
+  kids    = "\\bkids?\\b|\\bchildren|\\bchild'?s?\\b|\\byouth\\b",
+  toddler = "toddler|infant|newborn|\\bbaby\\b",
+  boys    = "\\bboys?\\b|\\bboy's",
+  girls   = "\\bgirls?\\b|\\bgirl's",
+  women   = "\\bwomen'?s?\\b|\\bladies\\b",
+  men     = "\\bmen'?s?\\b",
+  family  = "\\bfamily\\b",
+  bulk    = "\\bbulk\\b|value pack|\\b[0-9]{2,} ?(pack|count|ct)\\b|pack of [0-9]{2,}",
+  school  = "\\bschool\\b|classroom"
+)
+
+amazon <- mutate(amazon, lower_title = tolower(coalesce(Title, "")))
+for (k in names(title_key_words)) {
+  amazon[[paste0("title_", k)]] <- str_detect(amazon$lower_title, title_key_words[[k]])
+}
+title_features <- amazon |>
+    group_by(Survey.ResponseID) |>
+    summarize(across(starts_with("title_"), mean), .groups = "drop")
+```
+
+### Top 50 Categories
+```{r}
+top_categories <- category_counts |>
+  filter(!is.na(Category) & Category != "") |>
+  count(Category, name = "n_buyers", sort = TRUE) |>
+  arrange(desc(n_buyers)) |>
+  slice_head(n = 50) |>
+  pull(Category)
+
+# share of each person's items in each top 50 category
+top_cat_features <- category_counts |>
+    filter(Category %in% top_categories) |>
+    left_join(select(person_features, Survey.ResponseID, total_items), by = "Survey.ResponseID") |>
+    mutate(share = items / total_items) |>
+    select(Survey.ResponseID, Category, share) |>
+    pivot_wider(names_from = Category, values_from = share, names_prefix = "cat_", values_fill = 0)
+```
+
+### Join Features
+```{r join-features}
+features_shared <- survey |>
+    select(Survey.ResponseID, test, hh_size = Q.amazon.use.hh.size.num, gender = Q.demos.gender, state = Q.demos.state) |>
+    left_join(person_features, by = "Survey.ResponseID") |>
+    left_join(group_features, by = "Survey.ResponseID") |>
+    left_join(title_features, by = "Survey.ResponseID") |>
+    left_join(top_cat_features, by = "Survey.ResponseID")
+
+# Model 1 version
+full_m1 <- features_shared |>
+    mutate(across(where(is.numeric) & !all_of(c("hh_size", "test", "Survey.ResponseID")), ~ coalesce(.x, 0)),
+           gender = factor(coalesce(as.character(gender), "UNKNOWN")),
+           state = factor(coalesce(as.character(state), "UNKNOWN")))
+train_m1 <- full_m1 |> filter(!test) |> select(-test, -Survey.ResponseID)
+test_m1 <- full_m1 |> filter(test) |> select(-test, -hh_size)
+
+# Model 3 version
+full_m3 <- features_shared |>
+    mutate(across(where(is.numeric) & !hh_size, ~ coalesce(.x, 0)),
+           gender = factor(gender),
+           state = factor(state))
+train_m3 <- full_m3 |> filter(!test) |> select(-test, -Survey.ResponseID)
+test_m3 <- full_m3 |> filter(test) |> select(-test, -hh_size)
+
+# AI help to compile multiple models into one Rmd and ensure datasets stay consistent
+```
+
+# Model 1: Elastic Net Regression
+
+```{r m1-design-matrix}
+# AI help to create design matrix
+stopifnot(!anyNA(train_m1$hh_size), is.numeric(train_m1$hh_size))
+# Encode categorical variables consistently across training and Kaggle test data.
+predictor_names <- setdiff(names(train_m1), "hh_size")
+all_x <- bind_rows(select(train_m1, all_of(predictor_names)),
+                   select(test_m1, all_of(predictor_names)))
+all_x <- all_x |> mutate(across(where(is.numeric),
+                               ~ replace(.x, !is.finite(.x), 0)))
+# Drop constant predictors (including factors with only one observed level).
+keep <- vapply(all_x, function(z) length(unique(z)) > 1, logical(1))
+all_x <- all_x[, keep, drop = FALSE]
+x <- model.matrix(~ . - 1, data = all_x)
+n <- nrow(train_m1)
+x_train <- x[seq_len(n), , drop = FALSE]
+x_test <- x[n + seq_len(nrow(test_m1)), , drop = FALSE]
+y <- train_m1$hh_size
+stopifnot(nrow(x_train) == length(y), all(is.finite(x)))
+clip <- function(z) pmin(pmax(z, 1), 4)
+```
+
+
+```{r m1-tuning}
+# AI help for tuning
+set.seed(101)
+alpha_grid <- seq(0, 1, by = 0.1)
+make_folds <- function(n) sample(rep(1:5, length.out = n))
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+tune_en <- function(x, y, foldid) {
+  fits <- lapply(alpha_grid, function(a) {
+    cv.glmnet(x, y, alpha = a, family = "gaussian",
+              foldid = foldid, type.measure = "mse",
+              standardize = TRUE, keep = TRUE)
+  })
+  scores <- lapply(fits, function(f) {
+    sqrt(colMeans((clip(f$fit.preval) - y)^2, na.rm = FALSE))
+  })
+  best_idx <- vapply(scores, function(s) which.min(replace(s, !is.finite(s), Inf)), integer(1))
+  results <- data.frame(alpha = alpha_grid,
+    lambda = vapply(seq_along(fits), function(i) fits[[i]]$lambda[best_idx[i]], numeric(1)),
+    RMSE = vapply(seq_along(fits), function(i) scores[[i]][best_idx[i]], numeric(1)))
+  j <- which.min(results$RMSE)
+  list(fit = fits[[j]], best = results[j, ], results = results)
+}
+outer_fold <- make_folds(n)
+oof <- rep(NA_real_, n)
+for (k in 1:5) {
+  tr <- which(outer_fold != k)
+  va <- which(outer_fold == k)
+  tuned <- tune_en(x_train[tr, , drop = FALSE], y[tr], make_folds(length(tr)))
+  oof[va] <- clip(as.numeric(predict(tuned$fit,
+    newx = x_train[va, , drop = FALSE], s = tuned$best$lambda)))
+}
+fold_results <- data.frame(Fold = 1:5,
+  RMSE = sapply(1:5, function(k) rmse(y[outer_fold == k], oof[outer_fold == k])))
+cv_rmse <- rmse(y, oof)
+knitr::kable(fold_results, digits = 5)
+cv_rmse
+
+# Tune again on all labeled observations for the final Kaggle model.
+final_en <- tune_en(x_train, y, make_folds(n))
+knitr::kable(final_en$results, digits = 5)
+knitr::kable(final_en$best, digits = 5)
+```
+
+```{r m1-submission}
+predict_en <- function(z) clip(as.numeric(predict(final_en$fit, newx = z,
+                                                  s = final_en$best$lambda)))
+
+submission_m1 <- data.frame(Survey.ResponseID = test_m1$Survey.ResponseID,
+                            Q.amazon.use.hh.size.num = predict_en(x_test))
+stopifnot(!anyDuplicated(submission_m1$Survey.ResponseID),
+          !anyDuplicated(sample_sol$Survey.ResponseID))
+submission_m1 <- sample_sol |> select(Survey.ResponseID) |>
+  left_join(submission_m1, by = "Survey.ResponseID")
+
+# Stop if any of the rows produce NA or we don't have 2,000 rows
+stopifnot(!anyNA(submission_m1$Q.amazon.use.hh.size.num),
+          nrow(submission_m1) == nrow(sample_sol))
+# write.csv(submission_m1, "submission_model1_elastic_net.csv", row.names = FALSE)
+```
+
+# Model 2: Average of Tuned XGBoost and Random Forest
+
+## Preprocessing
+```{r}
+# Same column names as read.csv() with its default check.names = TRUE
+amazon_m2 <- amazon_raw
+names(amazon_m2) <- make.names(names(amazon_m2), unique = TRUE)
+
+# Preprocessing for original Amazon dataset
+amazon_m2 <- amazon_m2 |>
+  mutate(spend = Purchase.Price.Per.Unit * Quantity, # Spend predictor
+         Order.Date = as.Date(Order.Date)) # Change format
+
+# Feature engineering for Amazon dataset grouped by user
+user_grouped <- amazon_m2 |>
+  group_by(Survey.ResponseID) |>
+  summarise(n_order = n(), # Number of orders,
+            n_order_days = n_distinct(Order.Date),
+            items_per_day = sum(Quantity) / n_order_days,
+            total_spend = sum(spend, na.rm = TRUE), # Total spending
+            mean_spend = mean(spend, na.rm = TRUE), # Average spending
+            max_spend = max(spend, na.rm = TRUE), # Greatest expenditure
+            spend_per_day = total_spend / n_order_days, # Spending per day
+            mean_qty = mean(Quantity, na.rm = TRUE), # Average quantity purchased
+            max_qty = max(Quantity, na.rm = TRUE), # Greatest quantity purchased in one order
+            total_qty = sum(Quantity, na.rm = TRUE), # Total quantity purchased
+            pct_multi_qty = mean(Quantity > 1, na.rm = TRUE), # Percentage of orders made where the quantity of the item was > 1
+            mean_price = mean(Purchase.Price.Per.Unit, na.rm = TRUE), # How much they spend on average
+            n_cats = n_distinct(Category, na.rm = TRUE), # Number of categories they purchased in
+            state = names(which.max(table(Shipping.Address.State))), # Most common delivery state
+            first_order = min(Order.Date, na.rm = TRUE), # First chronological order
+            last_order = max(Order.Date, na.rm = TRUE), # Last chronological order
+            .groups = "drop") |>
+  mutate(
+    tenure_days = as.numeric(last_order - first_order) + 1, # How many days from first order to last order?
+    order_per_month = n_order / (tenure_days / 30)) # Orders per month
+```
+
+```{r m2-categories}
+category_counts_m2 <- group_by(amazon_m2, Survey.ResponseID, Category) |> # number items in each category a user purchases
+                      summarize(items = sum(Quantity), .groups = "drop")
+
+category_lookup_m2 <- data.frame(Category = unique(amazon_m2$Category))
+for (i in names(category_groups)) {
+    category_lookup_m2[[i]] <- str_detect(category_lookup_m2$Category, category_groups[[i]]["inc"]) &
+                               !str_detect(category_lookup_m2$Category, category_groups[[i]]["exc"])
+}
+
+group_features_m2 <- left_join(category_counts_m2, category_lookup_m2, by = "Category") |> group_by(Survey.ResponseID) |> summarize(total_items = sum(items), .groups = "drop")
+for (g in names(category_groups)) {
+    items_in_group <- left_join(category_counts_m2, category_lookup_m2, by = "Category") |>
+                      group_by(Survey.ResponseID) |>
+                      summarize(n = sum(items[.data[[g]]]), .groups = "drop")
+    group_features_m2[[paste0("share_", g)]] <- items_in_group$n / group_features_m2$total_items
+    group_features_m2[[paste0("any_", g)]] <- as.integer(items_in_group$n > 0)
+}
+group_features_m2 <- select(group_features_m2, -total_items)
+```
+
+```{r m2-titles}
+amazon_m2 <- mutate(amazon_m2, lower_title = tolower(coalesce(Title, "")))
+for (k in names(title_key_words)) {
+  amazon_m2[[paste0("title_", k)]] <- str_detect(amazon_m2$lower_title, title_key_words[[k]])
+}
+title_features_m2 <- amazon_m2 |>
+    group_by(Survey.ResponseID) |>
+    summarize(across(starts_with("title_"), mean), .groups = "drop")
+```
+
+```{r m2-top-categories}
+top_categories_m2 <- category_counts_m2 |>
+  filter(!is.na(Category) & Category != "") |>
+  count(Category, name = "n_buyers", sort = TRUE) |>
+  arrange(desc(n_buyers)) |>
+  slice_head(n = 50) |>
+  pull(Category)
+
+# share of each person's items in each top 50 category
+top_cat_features_m2 <- category_counts_m2 |>
+    filter(Category %in% top_categories_m2) |>
+    left_join(select(user_grouped, Survey.ResponseID, total_qty), by = "Survey.ResponseID") |>
+    mutate(share = items / total_qty) |>
+    select(Survey.ResponseID, Category, share) |>
+    pivot_wider(names_from = Category, values_from = share, names_prefix = "cat_", values_fill = 0)
+```
+
+```{r m2-join}
+# Join everything together
+full_m2 <- survey |>
+  left_join(user_grouped, by = "Survey.ResponseID") |>
+  left_join(group_features_m2, by = "Survey.ResponseID") |>
+  left_join(top_cat_features_m2, by = "Survey.ResponseID") |>
+  left_join(title_features_m2, by = "Survey.ResponseID")
+
+set.seed(101)
+
+df_m2 <- full_m2 |>
+  mutate(has_purchases = as.integer(!is.na(n_order)), # make a column that will allow us to make sure the user made a purchase
+         across(c(starts_with("cat_"), starts_with("kw_"), n_order, total_spend), ~replace_na(.x, 0)),
+         across(where(is.numeric), ~ifelse(is.infinite(.x), NA, .x)),
+         Gender = as.factor(Q.demos.gender), # Make Gender a factor
+         state = as.factor(state)) # Make State a factor
+
+# Remove columns from the survey, except for our target column
+q_drop <- setdiff(grep("^Q\\.", names(df_m2), value = TRUE),
+                  "Q.amazon.use.hh.size.num")
+df_m2 <- df_m2 |> select(-all_of(q_drop))
+df_m2 <- df_m2 |> select(-first_order, -last_order)
+
+# Train dataframe
+train_df <- df_m2 |>
+  filter(test == 0) |>
+  mutate(target = as.numeric(Q.amazon.use.hh.size.num)) |>
+  select(-Survey.ResponseID, -test, -Q.amazon.use.hh.size.num)
+
+# Test dataframe
+test_df <- df_m2 |> filter(test == TRUE)
+
+# Baseline to beat: Training deviation from the mean
+deviation <- sqrt(mean((train_df$target - mean(train_df$target))^2))
+deviation
+```
+
+## Tuned XGBoost
+```{r m2-xgboost}
+set.seed(101)
+
+task_hh <- as_task_regr(train_df, target = "target", id = "hh_size")
+
+# AI help to determine hyperparameter tuning
+xgb_base <- lrn("regr.xgboost",
+      booster = "gbtree",
+      eta = to_tune(1e-4, 1, logscale = TRUE),
+      max_depth = to_tune(1, 20),
+      nrounds = to_tune(50, 500),
+      colsample_bytree = to_tune(1e-1, 1),
+      colsample_bylevel = to_tune(1e-1, 1),
+      lambda = to_tune(1e-3, 1e3, logscale = TRUE),
+      alpha = to_tune(1e-3, 1e3, logscale = TRUE),
+      subsample = to_tune(1e-1, 1))
+
+encode_po <- po("encode", method = "one-hot")
+lrn_xgboost <- as_learner(encode_po %>>% xgb_base)
+
+at_xgb_m2 <- auto_tuner(
+  tuner = tnr("random_search"),
+  term_evals = 200,
+  learner = lrn_xgboost,
+  resampling = rsmp("cv", folds = 5),
+  measure = msr("regr.mse")
+)
+
+split <- partition(task = task_hh, ratio = 0.67)
+at_xgb_m2$train(task_hh, row_ids = split$train)
+at_xgb_m2$tuning_result
+```
+
+```{r m2-validation}
+# AI help with validation
+# Estimates for the validation set we left out
+at_xgb_preds <- at_xgb_m2$predict(task_hh, row_ids = split$test)
+at_xgb_preds$score(msr("regr.rmse"))
+
+# Compare against baselines
+lrn_xgb_default <- as_learner(po("encode", method = "one-hot") %>>% lrn("regr.xgboost"))
+lrn_xgb_default$train(task_hh, row_ids = split$train)
+
+c(mean_only = deviation,
+  default_xgb = lrn_xgb_default$predict(task_hh, row_ids = split$test)$score(msr("regr.rmse")),
+  tuned_xgb = at_xgb_preds$score(msr("regr.rmse"))
+)
+```
+
+```{r m2-xgboost-full}
+# Fit on all training data and predict the test set
+best_xgb <- at_xgb_m2$learner$clone(deep = TRUE)
+best_xgb$train(task_hh)
+
+new_x <- test_df |> select(all_of(task_hh$feature_names))
+pred_xgb <- best_xgb$predict_newdata(new_x)
+```
+
+## Tuned Random Forest and Average
+```{r m2-random-forest}
+# AI help to determine hyperparameter tuning
+rf <- lrn("regr.ranger",
+          num.trees = 500,
+          mtry.ratio = to_tune(0.05, 0.6),
+          min.node.size   = to_tune(1, 30),
+          sample.fraction = to_tune(0.5, 1))
+
+at_rf <- auto_tuner(
+  tuner      = tnr("random_search"),
+  learner    = rf,
+  resampling = rsmp("cv", folds = 5),
+  measure    = msr("regr.rmse"),
+  term_evals = 30
+)
+
+at_rf$train(task_hh, row_ids = split$train)
+truth <- task_hh$truth(split$test)
+p_rf <- at_rf$predict(task_hh, row_ids = split$test)$response
+
+p_xgb <- at_xgb_preds$response
+rmse_m2 <- function(p) sqrt(mean((truth - p)^2))
+
+scores <- data.frame(
+  XGBoost = rmse_m2(p_xgb),
+  Random_Forest = rmse_m2(p_rf),
+  Average = rmse_m2((p_xgb + p_rf)/2)
+)
+scores
+```
+
+```{r m2-submission}
+# Fitting tuned models to all the training data
+best_rf <- at_rf$learner$clone(deep = TRUE)
+best_rf$train(task_hh)
+
+pred_xgb <- pred_xgb$response
+pred_rf <- best_rf$predict_newdata(new_x)$response
+
+submission_m2 <- tibble(
+  Survey.ResponseID = test_df$Survey.ResponseID,
+  Q.amazon.use.hh.size.num = pmin(pmax((pred_xgb + pred_rf) / 2, 1), 4)
+)
+
+# Use the sample_sol file to make sure our submission is in the right format
+submission_m2 <- sample_sol |>
+  select(Survey.ResponseID) |>
+  left_join(submission_m2, by = "Survey.ResponseID")
+
+# Stop if any of the rows produce NA or we don't have 2,000 rows
+stopifnot(!anyNA(submission_m2$Q.amazon.use.hh.size.num),
+          nrow(submission_m2) == nrow(sample_sol))
+# write.csv(submission_m2, "submission_model2_xgb_rf.csv", row.names = FALSE)
+```
+
+# Model 3: Tuned XGBoost (Final Model)
+
+Same predictors as Model 1 before encoding. `gender` and `state` are one-hot encoded because XGBoost needs numeric inputs.
+
+```{r m3-xgboost}
+set.seed(101)
+
+tsk_xgb <- as_task_regr(train_m3, target = "hh_size", id = "hh_size")
+
+# AI help to determine hyperparameter tuning
+xgb <- lrn("regr.xgboost",
+           nthread          = 4,
+           nrounds          = to_tune(100, 1000),
+           eta              = to_tune(0.01, 0.1, logscale = TRUE),
+           max_depth        = to_tune(2, 6),
+           min_child_weight = to_tune(1, 20),
+           subsample        = to_tune(0.5, 1),
+           colsample_bytree = to_tune(0.3, 1),
+           lambda           = to_tune(1e-2, 1e2, logscale = TRUE),
+           alpha            = to_tune(1e-3, 10, logscale = TRUE))
+
+lrn_xgb <- as_learner(po("encode", method = "one-hot") %>>% xgb)
+
+at_xgb <- auto_tuner(
+  tuner      = tnr("random_search"),
+  learner    = lrn_xgb,
+  resampling = rsmp("cv", folds = 5),
+  measure    = msr("regr.rmse"),
+  term_evals = 50
+)
+
+at_xgb$train(tsk_xgb)
+at_xgb$tuning_result
+```
+
+
+# Final Submission: Model 3 (Tuned XGBoost)
+
+Our final Kaggle submission comes from Model 3, the tuned XGBoost trained above.
+
+```{r m3-submission}
+# AI help to ensure CSV matches submission format
+test_x_xgb <- select(test_m3, all_of(tsk_xgb$feature_names))
+xgb_pred <- predict(at_xgb, newdata = test_x_xgb)
+xgb_pred <- pmin(pmax(xgb_pred, 1), 4)
+
+submission_m3 <- data.frame(Survey.ResponseID = test_m3$Survey.ResponseID,
+                            Q.amazon.use.hh.size.num = xgb_pred)
+
+submission_m3 <- sample_sol |>
+  select(Survey.ResponseID) |>
+  left_join(submission_m3, by = "Survey.ResponseID")
+
+# Stop if any of the rows produce NA or we don't have 2,000 rows
+stopifnot(!anyNA(submission_m3$Q.amazon.use.hh.size.num),
+          nrow(submission_m3) == nrow(sample_sol))
+head(submission_m3)
+
+# Final submission (Model 3)
+write.csv(submission_m3, "submission.csv", row.names = FALSE)
+```
